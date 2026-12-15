@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# update - werkt alles bij op Fedora KDE, met voortgang en een keuzemenu na afloop.
+
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/update"
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/update-$(date +%F_%H%M%S).log"
+
+B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
+GRN=$'\e[32m'; RED=$'\e[31m'; YEL=$'\e[33m'; CYA=$'\e[36m'
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+NAMES=(); FUNCS=(); STATE=(); TIMES=(); MODE=()
+# add naam functie [par|seq]: par-stappen draaien tegelijk, seq-stappen daarna een voor een
+add() { NAMES+=("$1"); FUNCS+=("$2"); STATE+=(wait); TIMES+=(""); MODE+=("${3:-par}"); }
+
+# ---------- stappen ----------
+s_dnf()      { sudo -n dnf upgrade --refresh -y; }
+s_flatpak()  {
+    local rc=0
+    sudo -n flatpak update --system -y --noninteractive || rc=1
+    flatpak update --user -y --noninteractive || rc=1
+    return $rc
+}
+s_firmware() {
+    local rc
+    sudo -n fwupdmgr refresh; rc=$?
+    # 2 = niets te doen
+    [[ $rc -ne 0 && $rc -ne 2 ]] && echo "Firmwarelijst verversen mislukt (code $rc)"
+    # 2 = geen updates; nodig omdat 'update' ook 0 geeft als er niets te doen is
+    sudo -n fwupdmgr get-updates; rc=$?
+    [[ $rc -eq 2 ]] && return 0
+    [[ $rc -ne 0 ]] && return $rc
+    sudo -n fwupdmgr update -y --no-reboot-check; rc=$?
+    [[ $rc -eq 2 ]] && return 0
+    [[ $rc -eq 0 ]] && touch "$LOG.firmware"
+    return $rc
+}
+# ArtCraft-launcher en -apps zijn losse RPM's van GitHub (geen dnf-repo).
+# Per geïnstalleerd pakket: nieuwste release opzoeken en de x86_64-rpm installeren als die nieuwer is.
+artcraft_pkgs() {
+    rpm -qa --qf '%{NAME}\t%{VERSION}\t%{URL}\n' |
+        awk -F'\t' '$1=="artcraft-launcher" || ($1 ~ /craft$/ && $3 ~ /getartcraft\.com|github\.com/)'
+}
+artcraft_fetch() { # naam versie url map arch: zet $map/$naam.rpm neer als er een nieuwere is
+    local name=$1 ver=$2 url=$3 tmp=$4 arch=$5 repo tag latest asset
+    case $url in
+        *github.com/*)           repo=${url#*github.com/}; repo=${repo%%/releases*}; repo=${repo%/} ;;
+        *getartcraft.com/apps/*) repo="storytold/${url##*/apps/}"; repo=${repo%/} ;;
+        *) echo "$name: onbekende bron ($url), overgeslagen"; return 0 ;;
+    esac
+    curl -fsSL "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/$name.json" ||
+        { echo "$name: kon release niet ophalen ($repo)"; return 1; }
+    tag=$(jq -r .tag_name "$tmp/$name.json"); latest=${tag#v}
+    if [[ $latest == "$ver" || $(printf '%s\n%s\n' "$ver" "$latest" | sort -V | tail -n1) == "$ver" ]]; then
+        echo "$name $ver is actueel"; return 0
+    fi
+    asset=$(jq -r --arg a "linux-$arch.rpm" '.assets[] | select(.name | endswith($a)) | .browser_download_url' "$tmp/$name.json" | head -n1)
+    [[ -z $asset ]] && { echo "$name: geen $arch-rpm in release $tag"; return 1; }
+    if curl -fsSL --retry 3 -o "$tmp/$name.part" "$asset"; then
+        mv "$tmp/$name.part" "$tmp/$name.rpm"
+        echo "$name: $ver -> $latest gedownload"
+    else
+        echo "$name: download van $latest mislukt"; return 1
+    fi
+}
+s_artcraft() {
+    local name ver url tmp arch rc=0 pid pids=() rpms f
+    arch=$(uname -m)
+    tmp=$(mktemp -d) || return 1
+    # alle apps tegelijk controleren en downloaden
+    while IFS=$'\t' read -r name ver url; do
+        artcraft_fetch "$name" "$ver" "$url" "$tmp" "$arch" >"$tmp/$name.out" 2>&1 &
+        pids+=($!)
+    done < <(artcraft_pkgs)
+    for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+    cat "$tmp"/*.out 2>/dev/null
+    # en daarna in één dnf-transactie installeren
+    shopt -s nullglob; rpms=("$tmp"/*.rpm); shopt -u nullglob
+    if ((${#rpms[@]})); then
+        if ! sudo -n dnf install -y "${rpms[@]}"; then
+            echo "Samen installeren mislukt, nu een voor een"
+            for f in "${rpms[@]}"; do sudo -n dnf install -y "$f" || rc=1; done
+        fi
+    fi
+    rm -rf "$tmp"
+    return $rc
+}
+s_snap()      { sudo -n snap refresh; }
+s_distrobox() { distrobox upgrade --all; }
+s_pipx()      { pipx upgrade-all; }
+s_fisher()    { fish -c 'fisher update'; }
+s_akmods()    { sudo -n akmods; }
+
+# Eerst alles wat elkaar niet in de weg zit tegelijk; daarna wat op dnf moet wachten
+# (dnf kan maar één transactie tegelijk draaien).
+have dnf        && add "Systeempakketten (dnf)"       s_dnf
+have flatpak    && add "Flatpak-apps (Discover)"      s_flatpak
+have fwupdmgr   && add "Firmware"                     s_firmware
+have snap       && add "Snap-apps"                    s_snap
+have distrobox  && add "Distrobox-containers"         s_distrobox
+have pipx       && add "Pipx-programma's"             s_pipx
+have fish && fish -c 'type -q fisher' 2>/dev/null && add "Fish-plugins (fisher)" s_fisher
+have curl && have jq && [[ -n $(artcraft_pkgs) ]] && add "ArtCraft-launcher en apps" s_artcraft seq
+have akmods     && add "Kernelmodules bouwen (Nvidia)" s_akmods seq
+
+TOTAL=${#NAMES[@]}
+(( TOTAL == 0 )) && { echo "Niets gevonden om bij te werken."; exit 1; }
+
+# ---------- scherm ----------
+SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+FRAME=0; DONE=0; RECENT=""; CUR=""; INFO=(); SUBS=(); PIDS=(); T0=(); SLOG=(); STOP=0; START=$SECONDS
+
+fmt() { printf '%d:%02d' $(($1 / 60)) $(($1 % 60)); }
+
+rule() { # teken aantal
+    local out
+    printf -v out '%*s' "$2" ''
+    printf '%s' "${out// /$1}"
+}
+
+box() { # kleur breedte links rechts
+    local c=$1 w=$2 left=$3 right=$4 gap
+    gap=$((w - ${#left} - ${#right} - 4)); ((gap < 1)) && gap=1
+    printf '  %s╭%s╮%s\e[K\n' "$c" "$(rule ─ $((w - 2)))" "$R"
+    printf '  %s│%s %s%s%s%*s%s%s%s %s│%s\e[K\n' "$c" "$R" "$B" "$left" "$R" "$gap" '' "$D" "$right" "$R" "$c" "$R"
+    printf '  %s╰%s╯%s\e[K\n' "$c" "$(rule ─ $((w - 2)))" "$R"
+}
+
+bar() { # percentage breedte, met kleurverloop blauw -> groen
+    local fill=$(($1 * $2 / 100)) i
+    for ((i = 0; i < $2; i++)); do
+        if ((i < fill)); then
+            printf '\e[38;2;%d;%d;%dm━' $((60 - 20 * i / $2)) $((140 + 80 * i / $2)) $((250 - 120 * i / $2))
+        else
+            printf '\e[38;2;70;74;82m━'
+        fi
+    done
+    printf '%s' "$R"
+}
+
+width() { # zet rows, cols en W (breedte van het kader)
+    read -r rows cols < <(stty size 2>/dev/null </dev/tty)
+    rows=${rows:-24}; cols=${cols:-80}
+    W=$((cols - 4)); ((W > 68)) && W=68; ((W < 40)) && W=40
+}
+
+draw() {
+    local rows cols W i icon style pct max line sub=0 head
+    width
+    for i in "${!SUBS[@]}"; do sub=$((sub + SUBS[i])); done
+    pct=$(((DONE * 100 + sub) / TOTAL))
+    printf '\e[H\e[K\n'
+    box "$CYA" "$W" "SYSTEEM UPDATE" "$(uname -n)"
+    printf '\e[K\n  %s  %s%3d%%%s  %s%s%s\e[K\n\e[K\n' \
+        "$(bar "$pct" $((W - 14)))" "$B" "$pct" "$R" "$D" "$(fmt $((SECONDS - START)))" "$R"
+    for ((i = 0; i < TOTAL; i++)); do
+        style=""
+        case ${STATE[i]} in
+            wait) icon="${D}○${R}"; style=$D ;;
+            run)  icon="${CYA}${SPIN[FRAME]}${R}"; style=$B ;;
+            ok)   icon="${GRN}✔${R}" ;;
+            fail) icon="${RED}✘${R}"; style=$RED ;;
+            skip) icon="${YEL}–${R}"; style=$D ;;
+        esac
+        printf '   %s  %s%-32s%s %s%5s%s' "$icon" "$style" "${NAMES[i]}" "$R" "$D" "${TIMES[i]}" "$R"
+        [[ -n ${INFO[i]} ]] && printf '\e[K\n      %s↳ %s%s' "$CYA" "${INFO[i]}" "$R"
+        printf '\e[K\n'
+    done
+    printf '\e[K\n'
+    max=$((rows - TOTAL - 11)); ((max > 10)) && max=10
+    if [[ -n $RECENT ]] && ((max > 0)); then
+        head="── $CUR "
+        printf '  %s%s%s%s\e[K\n' "$D" "$head" "$(rule ─ $((W - ${#head} > 0 ? W - ${#head} : 1)))" "$R"
+        while IFS= read -r line; do
+            printf '   %s%s%s\e[K\n' "$D" "${line:0:$((W - 2))}" "$R"
+        done < <(tail -n "$max" <<<"$RECENT")
+    fi
+    ((STOP)) && printf '  %sStopt na de huidige stap...%s\e[K\n' "$YEL" "$R"
+    printf '\e[J'
+}
+
+clean() { tr '\r' '\n' <"$1" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g'; }
+
+run_group() { # start de gegeven stappen tegelijk en wacht tot ze allemaal klaar zijn
+    local i part n m last phase alive show
+    for i in "$@"; do
+        if ((STOP)); then STATE[i]=skip; continue; fi
+        STATE[i]=run; SUBS[i]=0; T0[i]=$SECONDS
+        SLOG[i]=$(mktemp "$LOG_DIR/.stap.XXXXXX")
+        "${FUNCS[i]}" </dev/null >"${SLOG[i]}" 2>&1 &
+        PIDS[i]=$!
+    done
+    while :; do
+        alive=0; show=""
+        for i in "$@"; do
+            [[ ${STATE[i]} == run ]] || continue
+            TIMES[i]=$(fmt $((SECONDS - T0[i])))
+            if kill -0 "${PIDS[i]}" 2>/dev/null; then
+                alive=1; [[ -z $show ]] && show=$i
+                # dnf toont tellers als [ 3/20]
+                last=$(clean "${SLOG[i]}" | grep -E '^[[:space:]]*\[ *[0-9]+/[0-9]+\]' | tail -n 1)
+                if [[ $last =~ ([0-9]+)/([0-9]+) ]]; then
+                    n=$((10#${BASH_REMATCH[1]})); m=$((10#${BASH_REMATCH[2]}))
+                    ((m > 0)) && SUBS[i]=$((n * 100 / m))
+                    ((SUBS[i] > 99)) && SUBS[i]=99
+                    phase="downloaden"
+                    [[ $last =~ \]\ +(Verify|Prepare|Upgrading|Installing|Removing|Erasing|Reinstalling|Downgrading|Cleanup|Running) ]] && phase="installeren"
+                    INFO[i]="$phase: nog $((m - n)) van $m"
+                fi
+            else
+                if wait "${PIDS[i]}"; then STATE[i]=ok; else STATE[i]=fail; fi
+                { printf '\n===== %s =====\n' "${NAMES[i]}"; cat "${SLOG[i]}"; } >>"$LOG"
+                rm -f "${SLOG[i]}"
+                SUBS[i]=0; INFO[i]=""; DONE=$((DONE + 1))
+            fi
+        done
+        ((alive)) || break
+        # onderaan de uitvoer van de bovenste stap die nog bezig is
+        CUR=${NAMES[show]}
+        part=$(clean "${SLOG[show]}")
+        RECENT=$(grep -v '^[[:space:]]*$' <<<"$part" | tail -n 10 | tr -d '\000-\011\013-\037')
+        FRAME=$(((FRAME + 1) % ${#SPIN[@]}))
+        draw
+        sleep 0.15
+    done
+    RECENT=""
+    draw
+}
+
+# ---------- start ----------
+printf '\n  %sWachtwoord nodig voor de updates%s\n' "$B" "$R"
+sudo -v || exit 1
+
+( while kill -0 $$ 2>/dev/null; do sudo -n -v 2>/dev/null; sleep 50; done ) &
+KEEP=$!
+
+# Laptop niet laten slapen tijdens het updaten
+INHIBIT=""
+if have systemd-inhibit; then
+    systemd-inhibit --what=sleep:idle:handle-lid-switch --who=update \
+        --why="Updates bezig" sleep infinity >/dev/null 2>&1 &
+    INHIBIT=$!
+fi
+
+cleanup() {
+    kill "$KEEP" 2>/dev/null
+    [[ -n $INHIBIT ]] && kill "$INHIBIT" 2>/dev/null
+    printf '\e[?25h\e[?7h'
+}
+trap cleanup EXIT
+trap 'STOP=1' INT
+trap '' HUP
+
+printf '\e[?25l\e[?7l\e[2J'
+PAR=()
+for ((i = 0; i < TOTAL; i++)); do [[ ${MODE[i]} == par ]] && PAR+=("$i"); done
+((${#PAR[@]})) && run_group "${PAR[@]}"
+for ((i = 0; i < TOTAL; i++)); do [[ ${MODE[i]} == seq ]] && run_group "$i"; done
+RECENT=""
+draw
+cleanup
+
+# ---------- samenvatting ----------
+FAILED=0
+for ((i = 0; i < TOTAL; i++)); do
+    if [[ ${STATE[i]} == fail ]]; then
+        FAILED=1
+        printf '\n  %s✘ %s mislukt:%s\n' "$RED" "${NAMES[i]}" "$R"
+        awk -v h="===== ${NAMES[i]} =====" '$0==h{f=1;next} /^===== /{f=0} f' "$LOG" |
+            tail -n 5 | sed 's/^/      /'
+    fi
+done
+
+width
+if ((STOP)); then
+    box "$YEL" "$W" "– Update afgebroken" "$(fmt $((SECONDS - START)))"
+elif ((FAILED)); then
+    box "$YEL" "$W" "! Klaar, maar niet alles is gelukt" "$(fmt $((SECONDS - START)))"
+else
+    box "$GRN" "$W" "✔ Alles is bijgewerkt" "$(fmt $((SECONDS - START)))"
+fi
+
+if [[ -e "$LOG.firmware" ]]; then
+    printf '  %sFirmware-update staat klaar: kies herstarten en houd de lader erin.%s\n' "$YEL" "$R"
+    rm -f "$LOG.firmware"
+elif have dnf && LC_ALL=C timeout 20 sudo -n dnf -C needs-restarting -r </dev/null 2>/dev/null | grep -qiE 'reboot is (required|needed)'; then
+    printf '  %sHerstart aanbevolen.%s\n' "$YEL" "$R"
+fi
+printf '  %sLog: %s%s\n' "$D" "$LOG" "$R"
+
+# ---------- keuze ----------
+printf '\n  %sWat nu?%s\n' "$B" "$R"
+printf '    %s[1]%s Niks %s(Enter)%s\n    %s[2]%s Afsluiten\n    %s[3]%s Herstarten\n' "$CYA" "$R" "$D" "$R" "$CYA" "$R" "$CYA" "$R"
+have plasma-discover && printf '    %s[4]%s Discover openen (widgets/thema'\''s controleren)\n' "$CYA" "$R"
+trap - INT
+while read -t 0.1 -rsn 100 _; do :; done  # eerdere toetsaanslagen negeren
+while true; do
+    read -rp '  Keuze: ' keuze || exit 0
+    case $keuze in
+        ""|1) break ;;
+        2) systemctl poweroff; break ;;
+        3) systemctl reboot; break ;;
+        4) if have plasma-discover; then
+               setsid -f plasma-discover --mode update >/dev/null 2>&1
+               break
+           fi ;;
+    esac
+    echo "  Kies 1, 2, 3 of 4."
+done
